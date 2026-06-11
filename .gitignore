@@ -1,0 +1,3 @@
+# Local compose overrides and env files (may contain machine-specific paths)
+.env
+docker-compose.override.yml
