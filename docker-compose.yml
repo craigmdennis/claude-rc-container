@@ -1,0 +1,45 @@
+services:
+  claude-rc:
+    build: .
+    container_name: claude-rc
+    restart: unless-stopped
+    # tmux and the one-time interactive login both want a TTY.
+    tty: true
+    stdin_open: true
+    # NOTE: no ports. Remote Control is outbound HTTPS only — the container
+    # registers with the Anthropic API and polls for work. Never add a
+    # `ports:` section; nothing here listens for inbound connections.
+    environment:
+      # Session name shown in the Claude app's Code tab.
+      RC_NAME: "sakaar"
+      # Where sessions run inside the container.
+      RC_WORKDIR: "/workspace"
+      # same-dir (default) | worktree (one git worktree per session,
+      # requires the workdir to be a git repo) | session (single session)
+      RC_SPAWN: "same-dir"
+      # Max concurrent sessions (claude's default is 32). Not valid
+      # together with RC_SPAWN=session.
+      # RC_CAPACITY: "8"
+    volumes:
+      # Claude Code credentials, config, workspace trust, and persisted
+      # npm/pip installs. Create and chown to 1000:100 first — see README.
+      - /mnt/user/appdata/claude-rc/claude-home:/home/claude/.claude
+      # The projects Claude can touch. Mount only what it should see.
+      - /mnt/user/projects:/workspace
+      # Read-only reference material (docs, specs) — Claude can read but
+      # never modify anything mounted with :ro
+      # - /mnt/user/documents/specs:/reference:ro
+    healthcheck:
+      # Healthy = the tmux session "rc" exists AND a claude remote-control
+      # process is alive. The [c] bracket stops pgrep matching the
+      # healthcheck's own command line. Reports unhealthy until the one-time
+      # login is done (the entrypoint idles without credentials).
+      test:
+        [
+          "CMD-SHELL",
+          "tmux has-session -t rc 2>/dev/null && pgrep -f '[c]laude remote-control' >/dev/null",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
