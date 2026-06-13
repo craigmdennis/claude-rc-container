@@ -4,11 +4,13 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Base tooling + Node.js LTS via NodeSource (nodejs ships npm).
 # procps provides pgrep for the compose healthcheck.
+# openssh-server runs a non-root sshd for laptop/IDE access (see sshd_config).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
     openssh-client \
+    openssh-server \
     procps \
     python3 \
     python3-pip \
@@ -28,6 +30,11 @@ RUN useradd --create-home --uid 1000 --gid 100 --shell /bin/bash claude
 RUN mkdir -p /workspace && chown claude:users /workspace
 
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
+
+# Non-root sshd config (started by the entrypoint) and a profile.d snippet that
+# lands interactive login shells in /workspace rather than /home/claude.
+COPY --chmod=644 sshd_config /etc/ssh/sshd_config_claude
+COPY --chmod=644 profile.d-workspace.sh /etc/profile.d/zz-workspace.sh
 
 USER claude
 WORKDIR /home/claude

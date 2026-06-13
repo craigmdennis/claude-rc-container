@@ -6,10 +6,21 @@ services:
     # tmux and the one-time interactive login both want a TTY.
     tty: true
     stdin_open: true
-    # NOTE: no ports. Remote Control is outbound HTTPS only — the container
-    # registers with the Anthropic API and polls for work. Never add a
-    # `ports:` section; nothing here listens for inbound connections.
+    # Remote Control itself is still outbound HTTPS only. The ports below are
+    # the ONLY inbound surface, and every one is bound to ${TAILSCALE_IP} — the
+    # Unraid host's Tailscale address from .env — so they're reachable over the
+    # tailnet but not the LAN or the internet. If .env is missing, the binding
+    # falls back to 127.0.0.1 (loopback only): fail-closed, nothing exposed, and
+    # the entrypoint logs why. Bind to a routable interface ONLY via the
+    # tailnet IP; never publish these on 0.0.0.0.
+    ports:
+      - "${TAILSCALE_IP:-127.0.0.1}:2222:2222" # sshd (laptop / VS Code Remote-SSH)
+      - "${TAILSCALE_IP:-127.0.0.1}:5173:5173" # Vite dev server
+      - "${TAILSCALE_IP:-127.0.0.1}:3000:3000" # Next / Express dev server
     environment:
+      # Mirrored in so the entrypoint can warn when .env is missing (the
+      # container can't see .env itself — Compose reads it host-side).
+      TAILSCALE_IP: "${TAILSCALE_IP:-}"
       # Session name shown in the Claude app's Code tab.
       RC_NAME: "sakaar"
       # Where sessions run inside the container.

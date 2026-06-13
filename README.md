@@ -2,15 +2,19 @@
 
 Run Claude Code's official [Remote Control](https://code.claude.com/docs/en/remote-control) feature persistently on an Unraid server, so you can drive sessions from the Claude mobile app with no laptop open.
 
-The container runs `claude remote-control` in a supervised tmux session. Remote Control makes outbound HTTPS connections only; nothing listens for inbound traffic, so there are no ports, no reverse proxy, and no tunnel involved. If the process exits (it does this by design after roughly 10 minutes of network loss), the supervisor restarts it 15 seconds later and the session re-registers.
+The container runs `claude remote-control` in a supervised tmux session. Remote Control makes outbound HTTPS connections only — driving sessions from the Claude app needs no inbound ports, reverse proxy, or tunnel. If the process exits (it does this by design after roughly 10 minutes of network loss), the supervisor restarts it 15 seconds later and the session re-registers.
 
-Four files do all the work:
+Optionally, the container also runs a non-root SSH server and publishes dev-server ports, all bound to the host's Tailscale address — so you can also work from a laptop terminal or IDE and view `npm run dev` in a browser, from anywhere, without exposing anything to your LAN or the internet. See [Remote access over Tailscale](#remote-access-over-tailscale-ssh--dev-servers). This is opt-in: leave `.env` unset and the container behaves exactly as the outbound-only original.
+
+The files that do the work:
 
 | File | What it does |
 | --- | --- |
-| `Dockerfile` | Debian slim + Node LTS, Python, git, tmux; Claude Code via the official installer; non-root `claude` user |
-| `entrypoint.sh` | Prints login instructions until you've authenticated, then supervises `claude remote-control` in tmux |
-| `docker-compose.yml` | Bind mounts, healthcheck, restart policy. No ports. |
+| `Dockerfile` | Debian slim + Node LTS, Python, git, tmux; Claude Code via the official installer; non-root `claude` user; openssh-server |
+| `entrypoint.sh` | Prints login instructions until you've authenticated, then supervises `claude remote-control` in tmux; also starts sshd |
+| `docker-compose.yml` | Bind mounts, healthcheck, restart policy, tailnet-bound ports |
+| `sshd_config` | Non-root, key-only sshd config baked into the image |
+| `.env.example` | Template for the one local setting (`TAILSCALE_IP`) |
 | `README.md` | You are here |
 
 ## Prerequisites
@@ -137,6 +141,64 @@ docker compose logs -f
 
 You should see the supervisor start Claude again and a fresh session URL appear. In the Claude app, the session shows a green dot again within a minute or so. The same recovery happens unattended after power cuts (`restart: unless-stopped`), Unraid array restarts, and the ~10-minute network-loss timeout described below.
 
+## Remote access over Tailscale (SSH + dev servers)
+
+Driving Claude from your phone needs none of this. Set it up only if you also want to: SSH into the container for a native terminal or VS Code Remote-SSH, and open a running dev server (`npm run dev`) in a browser on your phone or laptop. Everything here is reachable only over your tailnet — never the LAN or the internet.
+
+This uses Unraid's **built-in** Tailscale (no plugin, no sidecar container) to put the *host* on your tailnet; the container is reached at the host's tailnet name. It coexists with any Cloudflare tunnels you already run — they don't interact.
+
+### Setup
+
+1. **Put the host on your tailnet.** Unraid **Settings → Tailscale**, sign in, and note the host's Tailscale IP (`100.x.y.z`, also shown as `tailscale ip -4`) and its MagicDNS name.
+2. **Set `TAILSCALE_IP`.** In the clone:
+   ```bash
+   cp .env.example .env
+   # edit .env, set TAILSCALE_IP to the host's tailnet IP from step 1
+   ```
+   Every published port binds to this address. If `.env` is missing, the ports fall back to `127.0.0.1` (loopback only) and the entrypoint logs a warning — the container still runs, but remote access won't work until you set it.
+3. **Authorize your SSH key.** From the Unraid terminal, drop your laptop's public key into the persisted SSH dir (create the file if absent):
+   ```bash
+   mkdir -p /mnt/user/appdata/claude-rc/claude-home/ssh
+   cat /path/to/your/id_ed25519.pub \
+       >> /mnt/user/appdata/claude-rc/claude-home/ssh/authorized_keys
+   chown -R 1000:100 /mnt/user/appdata/claude-rc/claude-home/ssh
+   ```
+   sshd is key-only; without an `authorized_keys` it logs a warning and stays off. The host key is generated here on first start and persists, so you won't get "host key changed" warnings after a rebuild.
+4. **Rebuild and start:**
+   ```bash
+   docker compose build
+   docker compose up -d
+   ```
+
+### Connecting from a laptop
+
+```bash
+ssh claude@<host-tailnet-name> -p 2222
+```
+
+You land in `/workspace`. For VS Code / Cursor Remote-SSH, add to `~/.ssh/config`:
+
+```
+Host claude-rc
+    HostName <host-tailnet-name>
+    User claude
+    Port 2222
+```
+
+Then "Connect to Host → claude-rc". A bonus of Remote-SSH: it auto-forwards any port a process opens inside the container to your laptop's `localhost`, so you can reach a dev server without the published ports at all.
+
+### Viewing a dev server
+
+The published ports are `5173` (Vite) and `3000` (Next/Express). Two things to know:
+
+- **Bind to `0.0.0.0` inside the container**, or the published port shows nothing. Vite needs `--host` (or `server.host: true`); Next.js binds all interfaces by default. Example: `npm run dev -- --host`.
+- **Run it so it outlives the chat.** A dev server Claude starts inside a Remote Control session can be reaped when that session ends. To leave it running and check from your phone later, start it in its own tmux session:
+  ```bash
+  tmux new -d -s dev 'cd /workspace/myproject && npm run dev -- --host'
+  ```
+
+Then browse to `http://<host-tailnet-name>:5173` from any device on your tailnet (turn the Tailscale app on first). To add another port, add a line to the `ports:` block in `docker-compose.yml` (bound the same `${TAILSCALE_IP}` way) and `docker compose up -d`.
+
 ## Maintenance
 
 **Updating Claude Code.** The CLI is baked into the image at build time, so update by rebuilding:
@@ -186,10 +248,11 @@ Accept the trust dialog, detach with `Ctrl-b d`, and it won't ask again for that
 
 ## Security model
 
-- **Outbound only.** Remote Control registers with the Anthropic API over HTTPS and polls for work. The container never listens on a port, the compose file publishes none, and there is no reverse proxy or Cloudflare Tunnel to configure. Your firewall needs nothing beyond ordinary outbound 443.
-- **Transport.** All traffic between your phone and the container travels through the Anthropic API over TLS, using short-lived, single-purpose credentials. There is no direct phone-to-server connection.
-- **Blast radius.** Claude runs as a non-root user inside the container and can only reach what you mount. The defaults give it `claude-home` and your projects share; anything mounted `:ro` is readable but never writable; anything not mounted does not exist as far as Claude is concerned. Granting access to more of the server is a deliberate edit to `docker-compose.yml`, not something that can happen from a phone session.
-- **Credentials.** The OAuth credential file in `claude-home` is the one secret in this setup. It stays on the array, never leaves the container except as TLS-protected API authentication, and is the thing to protect in backups.
+- **Remote Control is outbound only.** It registers with the Anthropic API over HTTPS and polls for work; all traffic between your phone and the container travels through that API over TLS, with short-lived credentials and no direct phone-to-server connection. The Claude-from-phone path needs no inbound ports at all.
+- **The only inbound surface is the tailnet-bound ports.** When you set `TAILSCALE_IP`, the compose file publishes sshd and the dev-server ports bound to that single address, so the kernel only accepts connections arriving on the Tailscale interface — nothing on the LAN or the internet can reach them. Leave `.env` unset and the ports fall back to loopback: zero inbound surface, same as the original outbound-only design. (Operational caveat: Docker can only bind to the Tailscale IP if Tailscale is up when the container starts. On Unraid the built-in Tailscale comes up before Docker, so this is fine; if you ever disable Tailscale, the container won't start until you update or remove `.env`.)
+- **SSH is non-root and key-only.** sshd runs as the `claude` user — it can only ever log you in as that one user, the same blast radius everything else here has — with passwords and root login disabled. Its host key and `authorized_keys` live in the `claude-home` bind mount.
+- **Blast radius.** Claude (and anyone who SSHes in) runs as a non-root user inside the container and can only reach what you mount. The defaults give it `claude-home` and your projects share; anything mounted `:ro` is readable but never writable; anything not mounted does not exist as far as the container is concerned. Granting access to more of the server is a deliberate edit to `docker-compose.yml`.
+- **Credentials.** The OAuth credential file in `claude-home` is the key secret in this setup (the SSH host key now lives alongside it). It stays on the array, never leaves the container except as TLS-protected API authentication, and is the thing to protect in backups.
 
 ## License
 

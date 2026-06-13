@@ -29,9 +29,33 @@ log() {
 shutdown() {
     log "stop signal received - shutting down"
     tmux kill-server 2>/dev/null || true
+    [ -f "${SSH_DIR}/sshd.pid" ] && kill "$(cat "${SSH_DIR}/sshd.pid")" 2>/dev/null || true
     exit 0
 }
 trap shutdown SIGTERM SIGINT
+
+SSH_DIR="${CLAUDE_HOME}/ssh"
+
+# Start a non-root sshd (config baked into the image) for laptop / IDE access.
+# Independent of the Claude supervisor: an sshd failure never touches Remote
+# Control or the healthcheck, and vice versa. Reachability is restricted to the
+# Tailscale IP by the host-side `ports:` binding, not here.
+start_sshd() {
+    mkdir -p "${SSH_DIR}"
+    if [ ! -f "${SSH_DIR}/ssh_host_ed25519_key" ]; then
+        ssh-keygen -t ed25519 -N '' -f "${SSH_DIR}/ssh_host_ed25519_key" -q
+        log "generated SSH host key in ${SSH_DIR}"
+    fi
+    if [ ! -f "${SSH_DIR}/authorized_keys" ]; then
+        log "WARNING: no ${SSH_DIR}/authorized_keys - SSH disabled until you add a public key"
+        return
+    fi
+    if /usr/sbin/sshd -f /etc/ssh/sshd_config_claude; then
+        log "sshd listening on port 2222 (reachable only via the published Tailscale binding)"
+    else
+        log "WARNING: sshd failed to start - continuing without SSH"
+    fi
+}
 
 # Remote Control only works with claude.ai OAuth. A stray API key both fails
 # the eligibility check and outranks the OAuth credentials in the volume, and
@@ -45,6 +69,13 @@ for var in ANTHROPIC_API_KEY DISABLE_TELEMETRY CLAUDE_CODE_DISABLE_NONESSENTIAL_
     fi
 done
 
+# Compose reads .env host-side, so the container can't see the file directly;
+# TAILSCALE_IP is mirrored into the environment specifically so we can warn here.
+# Empty means the `ports:` binding fell back to 127.0.0.1 (loopback only).
+if [ -z "${TAILSCALE_IP:-}" ]; then
+    log "WARNING: TAILSCALE_IP not set - ports bound to loopback only; SSH and dev servers are NOT reachable over the tailnet. Set TAILSCALE_IP in .env and 'docker compose up -d'."
+fi
+
 # The volume is only mounted at runtime, so the directories the persistence
 # env vars (NPM_CONFIG_PREFIX, NPM_CONFIG_CACHE, PYTHONUSERBASE, ...) point
 # at have to be created here, not at image build time.
@@ -55,9 +86,15 @@ mkdir -p "${NPM_CONFIG_PREFIX:-${CLAUDE_HOME}/npm-global}/bin" \
 
 # `docker compose run --rm claude-rc <cmd>` passthrough, e.g. for the
 # one-time `claude` login before the supervisor has credentials to run with.
+# This is a throwaway one-shot, so don't bring sshd up for it.
 if [ "$#" -gt 0 ]; then
     exec "$@"
 fi
+
+# Bring SSH up for the long-running container, before either the unauthenticated
+# idle or the authenticated supervisor loop - so you can SSH in even during the
+# pre-login idle.
+start_sshd
 
 if [ ! -f "${CLAUDE_HOME}/.credentials.json" ]; then
     cat <<EOF

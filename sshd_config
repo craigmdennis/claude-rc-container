@@ -1,0 +1,45 @@
+# sshd config for claude-rc-container.
+#
+# This sshd runs as the non-root `claude` user (the image's USER), so every
+# path it needs to write or read host keys from lives under the bind-mounted
+# /home/claude/.claude, and PAM / the default privsep chroot (both root-only)
+# are disabled. It can only ever authenticate the one user it runs as.
+#
+# Reachability is NOT controlled here: sshd listens on all container
+# interfaces, and the host-side `ports:` binding in docker-compose.yml is what
+# restricts access to the Tailscale IP. See the README security section.
+
+Port 2222
+AddressFamily any
+ListenAddress 0.0.0.0
+ListenAddress ::
+
+# Persisted in the bind mount so it survives image rebuilds (no client-side
+# "host key changed" warnings after a `docker compose build`).
+HostKey /home/claude/.claude/ssh/ssh_host_ed25519_key
+
+# Default /run/sshd.pid is not writable by a non-root sshd.
+PidFile /home/claude/.claude/ssh/sshd.pid
+
+AuthorizedKeysFile /home/claude/.claude/ssh/authorized_keys
+
+# SSH sessions don't inherit the image's ENV PATH (only `docker exec` does), so
+# set it here for the session environment. This covers non-interactive
+# `ssh host '<cmd>'` (e.g. launching a dev server in tmux); interactive login
+# shells additionally re-prepend these dirs via /etc/profile.d after
+# /etc/profile resets PATH.
+SetEnv PATH=/home/claude/.local/bin:/home/claude/.claude/npm-global/bin:/home/claude/.claude/python-user/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+
+# PAM requires root; a non-root sshd cannot use it.
+UsePAM no
+
+# Unraid shares are frequently group/world-writable, which makes sshd silently
+# refuse the key ("bad ownership or modes", visible only in the log). This is a
+# single-user container and the key dir lives in claude's own home, so relaxing
+# the check is acceptable.
+StrictModes no
