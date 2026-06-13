@@ -52,6 +52,9 @@ behaviour is untouched.
 ### 1. docker-compose.yml — first-ever `ports:` section
 
 ```yaml
+environment:
+  # Mirrored into the container so the entrypoint can warn when it's unset.
+  TAILSCALE_IP: "${TAILSCALE_IP:-}"
 ports:
   - "${TAILSCALE_IP:-127.0.0.1}:2222:2222"   # sshd
   - "${TAILSCALE_IP:-127.0.0.1}:5173:5173"   # Vite default
@@ -63,6 +66,15 @@ ports:
 - **Fail-closed default:** if `.env` is missing, ports bind to `127.0.0.1` —
   loopback only. Nothing breaks, nothing is exposed; remote access simply won't
   work until `.env` is set, and the README explains this symptom.
+- **Missing-`.env` is surfaced in the container log.** The container can't see
+  `.env` itself (Compose reads it host-side at `up` time), so `TAILSCALE_IP` is
+  *also* passed into the `environment:` block. The entrypoint logs a warning
+  when it's empty — fitting the existing warning pattern (the
+  `ANTHROPIC_API_KEY` block). Because both the `ports:` binding and the env
+  value read the same `${TAILSCALE_IP:-...}`, they can't disagree. Note that
+  Compose's `${VAR:-default}` syntax *suppresses* the host-side "variable not
+  set" warning, so without this mirror a missing `.env` would be silent on both
+  sides.
 - The existing "NOTE: no ports … never add a `ports:` section" comment is
   **replaced** with a comment explaining the new posture: inbound now exists, but
   only on the tailnet interface, and why the loopback default is safe.
@@ -72,32 +84,55 @@ ports:
 ### 2. Dockerfile — add sshd
 
 - Add `openssh-server` to the apt install list.
-- Bake a minimal `sshd_config` into the image with:
+- Bake a minimal `sshd_config` into the image (as `/etc/ssh/sshd_config_claude`,
+  a separate copied file — not the package default) with:
   - `Port 2222`
-  - `PasswordAuthentication no`, `PubkeyAuthentication yes`,
-    `PermitRootLogin no`
-  - `HostKey /home/claude/.claude/ssh/ssh_host_ed25519_key` (and rsa) — host
-    keys live in the **bind mount**, so they survive image rebuilds.
+  - `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
+    `PubkeyAuthentication yes`, `PermitRootLogin no`
+  - `UsePAM no` — PAM requires root; a non-root sshd can't use it.
+  - `StrictModes no` — Unraid shares are frequently group/world-writable, which
+    makes sshd silently refuse the key ("bad ownership or modes", log-only).
+    Acceptable: this is a single-user container and the dir is in claude's home.
+  - `HostKey /home/claude/.claude/ssh/ssh_host_ed25519_key` — host key lives in
+    the **bind mount**, so it survives image rebuilds (verified: no MITM warning
+    after `docker compose build && up -d`).
+  - `PidFile /home/claude/.claude/ssh/sshd.pid` — the default `/run/sshd.pid`
+    isn't writable by a non-root sshd.
   - `AuthorizedKeysFile /home/claude/.claude/ssh/authorized_keys` — also in the
     bind mount; maintainer drops their laptop pubkey there once.
-- sshd runs **as the `claude` user**, not root. A non-root sshd can only ever
-  log a client in as that one user — matching the blast radius the repo already
-  commits to. (Non-root sshd needs the host-key and config paths to be
-  user-owned and readable, which the bind-mount location under
-  `/home/claude/.claude` satisfies.)
+- sshd runs **as the `claude` user**, not root — in fact forced by the image's
+  existing `USER claude` / non-root entrypoint. A non-root sshd can only ever
+  log a client in as that one user, matching the blast radius the repo already
+  commits to. Port 2222 is unprivileged (>1024), so no capability is needed to
+  bind it. (This whole recipe — rootless sshd, key-only login, host-key
+  persistence, root/password rejection — was verified empirically in a
+  throwaway container before writing the real files.)
+
+### 2a. /etc/profile.d/zz-workspace.sh — land logins in /workspace
+
+SSH drops an interactive login into `$HOME` (`/home/claude`), not `/workspace`.
+A one-line `/etc/profile.d` script `cd`s into `/workspace` for interactive login
+shells (`if [ "$PWD" = "$HOME" ] && [ -d /workspace ]; then cd /workspace; fi`).
+This covers interactive SSH logins and `docker exec -it … bash`; it deliberately
+does **not** fire for non-login shells, so VS Code Remote-SSH's bootstrap and
+`ssh host '<command>'` invocations are unaffected (VS Code opens whatever folder
+you pick anyway). Verified: a real interactive login (`-bash`) lands in
+`/workspace`; a passed command runs a non-login shell and is untouched.
 
 ### 3. entrypoint.sh — start sshd alongside the supervisor
 
 Before the existing Remote Control loop:
 
-1. `mkdir -p /home/claude/.claude/ssh` (in the persisted volume).
-2. On first run, generate host keys into that dir if absent (ed25519 + rsa).
-3. If `authorized_keys` is absent, **log a warning and skip starting sshd** —
+1. If `TAILSCALE_IP` is empty, **log a warning** (ports bound to loopback only;
+   SSH and dev servers won't be reachable over the tailnet; set it in `.env`).
+2. `mkdir -p /home/claude/.claude/ssh` (in the persisted volume).
+3. On first run, generate the host key into that dir if absent (ed25519).
+4. If `authorized_keys` is absent, **log a warning and skip starting sshd** —
    SSH simply won't be available until a key is added. Remote Control proceeds
    regardless.
-4. Start sshd (e.g. `/usr/sbin/sshd -f <config>`), bound to all container
-   interfaces (the host-side `ports:` binding is what restricts reachability to
-   the tailnet IP).
+5. Start sshd (`/usr/sbin/sshd -f /etc/ssh/sshd_config_claude`), bound to all
+   container interfaces (the host-side `ports:` binding is what restricts
+   reachability to the tailnet IP).
 
 sshd is **independent** of the Claude supervision loop: a Claude crash never
 takes SSH down, and an sshd failure never affects Remote Control or the
