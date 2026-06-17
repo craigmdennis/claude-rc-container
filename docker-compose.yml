@@ -16,7 +16,7 @@ services:
     ports:
       - "${TAILSCALE_IP:-127.0.0.1}:2222:2222" # sshd (laptop / VS Code Remote-SSH)
       - "${TAILSCALE_IP:-127.0.0.1}:5173:5173" # Vite dev server
-      - "${TAILSCALE_IP:-127.0.0.1}:3000:3000" # Next / Express dev server
+      - "${TAILSCALE_IP:-127.0.0.1}:3210:3000" # Next / Express dev server (host 3210 -> container 3000)
     environment:
       # Mirrored in so the entrypoint can warn when .env is missing (the
       # container can't see .env itself — Compose reads it host-side).

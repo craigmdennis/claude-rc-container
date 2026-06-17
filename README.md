@@ -189,7 +189,7 @@ Then "Connect to Host → claude-rc". A bonus of Remote-SSH: it auto-forwards an
 
 ### Viewing a dev server
 
-The published ports are `5173` (Vite) and `3000` (Next/Express). Two things to know:
+The published ports are `5173` (Vite) and `3210` (Next/Express — host `3210` maps to the container's `3000`). Two things to know:
 
 - **Bind to `0.0.0.0` inside the container**, or the published port shows nothing. Vite needs `--host` (or `server.host: true`); Next.js binds all interfaces by default. Example: `npm run dev -- --host`.
 - **Run it so it outlives the chat.** A dev server Claude starts inside a Remote Control session can be reaped when that session ends. To leave it running and check from your phone later, start it in its own tmux session:
